@@ -16,9 +16,15 @@ import sys
 import anthropic
 from dotenv import load_dotenv
 
+import tracing
+
 # Read ANTHROPIC_API_KEY (and any other vars) from a local .env file if present.
 # Harmless if there is no .env - real environment variables still take priority.
 load_dotenv()
+
+# Set up the tracer once. Where traces go is controlled by env vars (see
+# tracing.py); with none set, the app runs exactly as before.
+tracer = tracing.init_tracing()
 
 MODEL = "claude-opus-4-8"
 
@@ -67,30 +73,79 @@ def extract_citations(content) -> list:
 # The single LLM call site. This is the function students instrument.
 # --------------------------------------------------------------------------- #
 def ask(client: anthropic.Anthropic, messages: list) -> str:
-    """Run one turn (resolving web-search pauses); stream text and return it."""
+    """Run one turn (resolving web-search pauses); stream text and return it.
+
+    Traced as one parent "chat_turn" span with a child "llm_call" span per model
+    invocation, so the web-search pause/continue loop reads as one clean trace.
+    """
     answer_parts: list[str] = []
     citations: list = []
+    question = messages[-1]["content"] if messages else ""
 
-    while True:
-        with client.messages.stream(
-            model=MODEL,
-            max_tokens=4096,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-        ) as stream:
-            for text in stream.text_stream:
-                print(text, end="", flush=True)
-                answer_parts.append(text)
-            final = stream.get_final_message()
+    with tracer.start_as_current_span("chat_turn") as turn:
+        turn.set_attribute(tracing.SPAN_KIND, "CHAIN")
+        turn.set_attribute(tracing.INPUT_VALUE, str(question))
 
-        messages.append({"role": "assistant", "content": final.content})
-        citations += extract_citations(final.content)
+        call_index = 0
+        prompt_tokens = completion_tokens = 0
+        web_searches = 0
 
-        if final.stop_reason == "pause_turn":
-            messages.append({"role": "user", "content": "Please continue."})
-            continue
-        break
+        while True:
+            with tracer.start_as_current_span("llm_call") as call:
+                call.set_attribute(tracing.SPAN_KIND, "LLM")
+                call.set_attribute(tracing.LLM_PROVIDER, "anthropic")
+                call.set_attribute(tracing.LLM_MODEL_NAME, MODEL)
+                call.set_attribute("llm.call_index", call_index)
+
+                with client.messages.stream(
+                    model=MODEL,
+                    max_tokens=4096,
+                    system=SYSTEM_PROMPT,
+                    tools=TOOLS,
+                    messages=messages,
+                ) as stream:
+                    for text in stream.text_stream:
+                        print(text, end="", flush=True)
+                        answer_parts.append(text)
+                    final = stream.get_final_message()
+
+                usage = getattr(final, "usage", None)
+                if usage is not None:
+                    call.set_attribute(tracing.LLM_TOKENS_PROMPT, usage.input_tokens)
+                    call.set_attribute(
+                        tracing.LLM_TOKENS_COMPLETION, usage.output_tokens
+                    )
+                    call.set_attribute(
+                        tracing.LLM_TOKENS_TOTAL,
+                        usage.input_tokens + usage.output_tokens,
+                    )
+                    prompt_tokens += usage.input_tokens
+                    completion_tokens += usage.output_tokens
+                call.set_attribute("llm.stop_reason", final.stop_reason or "")
+                calls_here = sum(
+                    1
+                    for b in final.content
+                    if getattr(b, "type", None) == "server_tool_use"
+                )
+                web_searches += calls_here
+                call.set_attribute("web_search.calls", calls_here)
+
+            messages.append({"role": "assistant", "content": final.content})
+            citations += extract_citations(final.content)
+            call_index += 1
+
+            if final.stop_reason == "pause_turn":
+                messages.append({"role": "user", "content": "Please continue."})
+                continue
+            break
+
+        turn.set_attribute("llm.model_calls", call_index)
+        turn.set_attribute(tracing.LLM_TOKENS_PROMPT, prompt_tokens)
+        turn.set_attribute(tracing.LLM_TOKENS_COMPLETION, completion_tokens)
+        turn.set_attribute(tracing.LLM_TOKENS_TOTAL, prompt_tokens + completion_tokens)
+        turn.set_attribute("web_search.total_calls", web_searches)
+        turn.set_attribute("citation.count", len({c["url"] for c in citations}))
+        turn.set_attribute(tracing.OUTPUT_VALUE, "".join(answer_parts))
 
     print()
     if citations:
