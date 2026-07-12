@@ -14,6 +14,11 @@ Usage:
 import sys
 
 import anthropic
+from dotenv import load_dotenv
+
+# Read ANTHROPIC_API_KEY (and any other vars) from a local .env file if present.
+# Harmless if there is no .env - real environment variables still take priority.
+load_dotenv()
 
 MODEL = "claude-opus-4-8"
 
