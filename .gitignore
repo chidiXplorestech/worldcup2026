@@ -3,3 +3,8 @@ __pycache__/
 .vercel/
 .env
 otel/*.env
+
+# Third-party skills installed via `npx skills add` (vendored, not our work)
+.agents/
+skills-lock.json
+.claude/skills/enprompta-instrumentation
